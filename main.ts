@@ -10,7 +10,11 @@
 // failed), or the close gives back 150 bps from the best close since entry
 // (the top is in). After any exit it waits 60 bars before it may buy again,
 // so a choppy market cannot make it re-buy the same failed breakout over and
-// over. One open position at most, long only, no leverage.
+// over. One open position at most, long only, no leverage. Bars are keyed on
+// their close time: only the newest unseen bar per batch enters the window (a
+// re-delivered or out-of-order bar is ignored), and a feed gap over five
+// minutes drops the window so it is rebuilt from fresh bars instead of
+// comparing pre-gap closes against a market that has moved on.
 //
 // Everything is a pure function of the bars seen so far: no clock, no
 // randomness, no environment reads, no network, no files. All price math is
@@ -18,7 +22,7 @@
 // same data produce byte-identical orders.
 
 import { runBars } from "./vendor/makefun-bars.ts";
-import type { BarsState, Batch, OrderInput } from "./vendor/makefun-bars.ts";
+import type { Bar, BarsState, Batch, OrderInput } from "./vendor/makefun-bars.ts";
 
 const SYMBOL = "CBBTC";
 
@@ -32,6 +36,9 @@ const STOP_BPS = 150;
 const PEAK_TRAIL_BPS = 150;
 // Bars to wait after an exit before a new entry may fire.
 const COOLDOWN_BARS = 60;
+// A gap between consecutive bars longer than this means the feed missed
+// bars: the Donchian window no longer spans the minutes it claims to.
+const GAP_MS = 5 * 60_000;
 // Slippage cap on every order, measured from the latest close.
 const MAX_SLIPPAGE_BPS = 300;
 
@@ -45,6 +52,12 @@ const closes: bigint[] = [];
 let entryClose: bigint | null = null;
 let peakClose: bigint | null = null;
 let lastExitSeq = -1_000_000;
+// Close time (ms) of the newest bar folded into `closes`, or -1 before the
+// first. Bars are keyed on it: a batch may carry more than one bar for the
+// symbol, and a feed may re-deliver one, so only the newest unseen bar
+// counts. Without this a stale or duplicated close would enter the Donchian
+// window and could fire a breakout on a price the market already left.
+let lastBarT = -1;
 
 function maxOfPrevious(n: number): bigint | null {
   if (closes.length < 2) return null;
@@ -68,8 +81,21 @@ function minOfPrevious(n: number): bigint | null {
 
 function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   if (state.warmingUp) return [];
-  const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-  if (bar === undefined) return [];
+  // Take the newest bar for the symbol: a batch can carry more than one,
+  // and `find` would return the oldest. Skip a bar that is not newer than
+  // the last one folded in (a re-delivery or an out-of-order straggler).
+  let bar: Bar | undefined;
+  for (const b of batch.bars) {
+    if (b.symbol === SYMBOL && (bar === undefined || b.t > bar.t)) bar = b;
+  }
+  if (bar === undefined || bar.t <= lastBarT) return [];
+  // A feed gap longer than GAP_MS means the Donchian window no longer spans
+  // the minutes it claims to: closes from before the gap would be compared
+  // against a market that has moved on. Drop the window and rebuild it from
+  // the bars after the gap; the price-based exits (stop, give-back cap) keep
+  // protecting an open position while the window rebuilds.
+  if (lastBarT >= 0 && bar.t - lastBarT > GAP_MS) closes.length = 0;
+  lastBarT = bar.t;
   const close = BigInt(bar.c);
   closes.push(close);
 
